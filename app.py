@@ -2,524 +2,94 @@
 app.py
 ------
 Streamlit web app: upload a skin photo and get a simple, plain-language
-result anyone can understand — now available in English, Hindi, Telugu,
-and Tamil.
+result anyone can understand. The chat assistant runs fully locally via
+Ollama (no API key, no billing, no internet required for the AI part).
+
+For "find me a dermatologist near X" type questions, this app looks up
+REAL nearby clinics using OpenStreetMap's free Nominatim + Overpass
+services, rather than letting the local LLM guess/hallucinate names.
 
 Usage:
-    streamlit run app.py
+    1. Make sure Ollama is running: `ollama serve` (in a separate terminal)
+    2. Make sure you've pulled a model: `ollama pull llama3.2`
+    3. streamlit run app.py
 """
 
 import json
+import textwrap
+import io
+import base64
 import numpy as np
+import pandas as pd
 import streamlit as st
 import tensorflow as tf
+import requests
 from PIL import Image
 
 MODEL_PATH = "models/skin_disease_model.keras"
 CLASS_NAMES_PATH = "models/class_names.json"
-IMG_SIZE = (224, 224)
+IMG_SIZE = (160, 160)
 
-LANGUAGES = {
-    "en": "English",
-    "hi": "हिन्दी (Hindi)",
-    "te": "తెలుగు (Telugu)",
-    "ta": "தமிழ் (Tamil)",
-}
+# Local Ollama settings
+OLLAMA_URL = "http://localhost:11434/api/chat"
+OLLAMA_MODEL = "llama3.2"
 
-# ---------------------------------------------------------------------------
-# UI strings, per language
-# ---------------------------------------------------------------------------
-UI_TEXT = {
-    "en": {
-        "page_title": "Skin Disease Detector",
-        "app_title": "🩺 Skin Disease Detector",
-        "intro": (
-            "Take or upload a clear photo of a spot on your skin. "
-            "This tool will give you a simple idea of what it might be — "
-            "in plain, everyday language."
-        ),
-        "disclaimer": (
-            "💙 **A quick note:** This tool gives you a helpful first impression, "
-            "not a medical diagnosis. It can make mistakes. If a spot worries you, "
-            "please see a doctor — no matter what this tool says."
-        ),
-        "uploader_label": "📷 Choose a photo from your device",
-        "photo_caption": "Your photo",
-        "spinner": "Taking a look...",
-        "this_looks_like": "This looks like:",
-        "confidence_prefix": "We're",
-        "confidence_suffix": "about this",
-        "what_should_you_do": "What should you do?",
-        "advice_high": "📅 **See a doctor soon.** It's better to get it checked and find out it's nothing, than to wait.",
-        "advice_medium": "📅 **Get it checked when you can.** Not an emergency, but worth mentioning to a doctor.",
-        "advice_low": "👀 **Keep an eye on it.** If it changes size, shape, or color, or starts bothering you, get it checked.",
-        "footer_note": (
-            "Remember: this tool looked at one photo and made its best guess. "
-            "A doctor can examine it in person, ask about your history, and "
-            "use tools this app doesn't have — always the safest next step "
-            "for anything that concerns you."
-        ),
-        "expander_label": "Want to see everything the tool considered?",
-        "language_label": "🌐 Language",
-        "care_tips_header": "🌿 Care Tips For This Spot",
-        "care_tips_note": (
-            "These are everyday habits, not a treatment — tailored to what this "
-            "particular spot looks like, to help you look after it and support "
-            "healthy skin."
-        ),
-    },
-    "hi": {
-        "page_title": "Skin Disease Detector",
-        "app_title": "🩺 स्किन डिजीज़ डिटेक्टर",
-        "intro": (
-            "अपनी त्वचा पर मौजूद किसी निशान की एक साफ़ फोटो लें या अपलोड करें। "
-            "यह टूल आपको आसान, रोज़मर्रा की भाषा में एक सामान्य अंदाज़ा देगा कि यह क्या हो सकता है।"
-        ),
-        "disclaimer": (
-            "💙 **ज़रूरी सूचना:** यह टूल एक मददगार प्रारंभिक अंदाज़ा देता है, "
-            "यह डॉक्टरी निदान (मेडिकल डायग्नोसिस) नहीं है। इसमें गलती हो सकती है। "
-            "अगर कोई निशान आपको चिंतित करता है, तो कृपया डॉक्टर से मिलें — चाहे यह टूल कुछ भी कहे।"
-        ),
-        "uploader_label": "📷 अपने डिवाइस से एक फोटो चुनें",
-        "photo_caption": "आपकी फोटो",
-        "spinner": "जांच की जा रही है...",
-        "this_looks_like": "यह ऐसा लगता है:",
-        "confidence_prefix": "हमें",
-        "confidence_suffix": "इस बारे में",
-        "what_should_you_do": "आपको क्या करना चाहिए?",
-        "advice_high": "📅 **जल्द ही डॉक्टर से मिलें।** इंतज़ार करने से बेहतर है कि इसकी जांच करवा लें और निश्चिंत हो जाएं।",
-        "advice_medium": "📅 **जब समय मिले, इसकी जांच करवाएं।** यह कोई आपातकालीन स्थिति नहीं है, लेकिन डॉक्टर को बताना ठीक रहेगा।",
-        "advice_low": "👀 **इस पर नज़र रखें।** अगर इसका आकार, रंग या रूप बदलता है, या यह परेशान करने लगे, तो जांच करवाएं।",
-        "footer_note": (
-            "याद रखें: इस टूल ने सिर्फ एक फोटो देखकर अपना सबसे अच्छा अंदाज़ा लगाया है। "
-            "डॉक्टर आपको प्रत्यक्ष रूप से जांच सकते हैं, आपका मेडिकल इतिहास पूछ सकते हैं, "
-            "और ऐसे साधनों का इस्तेमाल कर सकते हैं जो इस ऐप के पास नहीं हैं — "
-            "किसी भी चिंताजनक बात के लिए डॉक्टर से मिलना हमेशा सबसे सुरक्षित कदम है।"
-        ),
-        "expander_label": "टूल ने और क्या-क्या अंदाज़े लगाए, देखना चाहेंगे?",
-        "language_label": "🌐 भाषा",
-        "care_tips_header": "🌿 इस निशान के लिए देखभाल सुझाव",
-        "care_tips_note": (
-            "ये रोज़मर्रा की आदतें हैं, कोई इलाज नहीं — यह निशान जैसा दिखता है उसके हिसाब से "
-            "बनाई गई हैं, ताकि आप इसकी बेहतर देखभाल कर सकें।"
-        ),
-    },
-    "te": {
-        "page_title": "Skin Disease Detector",
-        "app_title": "🩺 స్కిన్ డిసీజ్ డిటెక్టర్",
-        "intro": (
-            "మీ చర్మంపై ఉన్న మచ్చ యొక్క స్పష్టమైన ఫోటో తీయండి లేదా అప్‌లోడ్ చేయండి. "
-            "ఈ టూల్ మీకు సులభమైన, రోజువారీ భాషలో అది ఏమిటో ఒక సాధారణ అంచనా ఇస్తుంది."
-        ),
-        "disclaimer": (
-            "💙 **ఒక ముఖ్యమైన గమనిక:** ఈ టూల్ మీకు ఒక ఉపయోగకరమైన మొదటి అభిప్రాయాన్ని ఇస్తుంది, "
-            "ఇది వైద్య నిర్ధారణ (మెడికల్ డయాగ్నసిస్) కాదు. దీనిలో తప్పులు జరగవచ్చు. "
-            "ఏదైనా మచ్చ మిమ్మల్ని ఆందోళనకు గురిచేస్తే, ఈ టూల్ ఏమి చెప్పినా, దయచేసి డాక్టర్‌ను సంప్రదించండి."
-        ),
-        "uploader_label": "📷 మీ పరికరం నుండి ఒక ఫోటోను ఎంచుకోండి",
-        "photo_caption": "మీ ఫోటో",
-        "spinner": "పరిశీలిస్తున్నాము...",
-        "this_looks_like": "ఇది ఇలా కనిపిస్తోంది:",
-        "confidence_prefix": "మేము దీని గురించి",
-        "confidence_suffix": "గా ఉన్నాము",
-        "what_should_you_do": "మీరు ఏమి చేయాలి?",
-        "advice_high": "📅 **త్వరలో డాక్టర్‌ను సంప్రదించండి.** ఆలస్యం చేయడం కంటే పరీక్ష చేయించుకుని నిర్ధారించుకోవడం మంచిది.",
-        "advice_medium": "📅 **వీలైనప్పుడు దీన్ని పరీక్షించుకోండి.** ఇది అత్యవసరం కాదు, కానీ డాక్టర్‌కు చెప్పడం మంచిది.",
-        "advice_low": "👀 **దీనిని గమనిస్తూ ఉండండి.** పరిమాణం, ఆకారం లేదా రంగు మారితే, లేదా ఇబ్బంది కలిగిస్తే, పరీక్షించుకోండి.",
-        "footer_note": (
-            "గుర్తుంచుకోండి: ఈ టూల్ కేవలం ఒక ఫోటోను చూసి తన అత్యుత్తమ అంచనా వేసింది. "
-            "డాక్టర్ మిమ్మల్ని ప్రత్యక్షంగా పరీక్షించగలరు, మీ వైద్య చరిత్రను అడగగలరు, "
-            "మరియు ఈ యాప్‌కు లేని పరికరాలను ఉపయోగించగలరు — మిమ్మల్ని ఆందోళనకు గురిచేసే "
-            "దేనికైనా డాక్టర్‌ను సంప్రదించడమే ఎప్పుడూ సురక్షితమైన తదుపరి అడుగు."
-        ),
-        "expander_label": "టూల్ పరిగణించిన అన్ని అవకాశాలను చూడాలనుకుంటున్నారా?",
-        "language_label": "🌐 భాష",
-        "care_tips_header": "🌿 ఈ మచ్చ కోసం సంరక్షణ చిట్కాలు",
-        "care_tips_note": (
-            "ఇవి రోజువారీ అలవాట్లు, చికిత్స కాదు — ఈ మచ్చ ఏ రకంగా కనిపిస్తుందో దానికి "
-            "తగినట్లుగా రూపొందించబడ్డాయి, తద్వారా మీరు దాన్ని బాగా చూసుకోవచ్చు."
-        ),
-    },
-    "ta": {
-        "page_title": "Skin Disease Detector",
-        "app_title": "🩺 சரும நோய் கண்டறிதல்",
-        "intro": (
-            "உங்கள் தோலில் உள்ள ஒரு புள்ளியின் தெளிவான புகைப்படத்தை எடுக்கவும் அல்லது பதிவேற்றவும். "
-            "இந்தக் கருவி எளிய, அன்றாட மொழியில் அது என்னவாக இருக்கலாம் என்பதற்கான ஒரு எளிய கருத்தை தரும்."
-        ),
-        "disclaimer": (
-            "💙 **ஒரு குறிப்பு:** இந்தக் கருவி ஒரு பயனுள்ள முதல் அபிப்ராயத்தை தருகிறது, "
-            "இது மருத்துவ கண்டறிதல் (Medical Diagnosis) அல்ல. இதில் தவறுகள் ஏற்படலாம். "
-            "ஒரு புள்ளி உங்களை கவலைப்படுத்தினால், இந்தக் கருவி என்ன சொன்னாலும், தயவுசெய்து மருத்துவரை அணுகவும்."
-        ),
-        "uploader_label": "📷 உங்கள் சாதனத்திலிருந்து ஒரு புகைப்படத்தைத் தேர்ந்தெடுக்கவும்",
-        "photo_caption": "உங்கள் புகைப்படம்",
-        "spinner": "பரிசோதிக்கிறோம்...",
-        "this_looks_like": "இது இப்படி தெரிகிறது:",
-        "confidence_prefix": "இது குறித்து நாங்கள்",
-        "confidence_suffix": "உள்ளோம்",
-        "what_should_you_do": "நீங்கள் என்ன செய்ய வேண்டும்?",
-        "advice_high": "📅 **விரைவில் மருத்துவரை அணுகவும்.** காத்திருப்பதை விட பரிசோதனை செய்து உறுதிப்படுத்திக் கொள்வது நல்லது.",
-        "advice_medium": "📅 **முடிந்தவுடன் பரிசோதனை செய்யுங்கள்.** இது அவசரநிலை அல்ல, ஆனால் மருத்துவரிடம் தெரிவிப்பது நல்லது.",
-        "advice_low": "👀 **இதை கவனித்து வாருங்கள்.** அளவு, வடிவம் அல்லது நிறம் மாறினால், அல்லது தொந்தரவு தந்தால், பரிசோதனை செய்யுங்கள்.",
-        "footer_note": (
-            "நினைவில் கொள்ளுங்கள்: இந்தக் கருவி ஒரே ஒரு புகைப்படத்தை பார்த்து தனது சிறந்த யூகத்தை தந்துள்ளது. "
-            "ஒரு மருத்துவர் உங்களை நேரடியாக பரிசோதிக்க முடியும், உங்கள் மருத்துவ வரலாற்றைக் கேட்க முடியும், "
-            "மேலும் இந்த ஆப்பில் இல்லாத கருவிகளைப் பயன்படுத்த முடியும் — கவலை அளிக்கும் எதற்கும் "
-            "மருத்துவரை அணுகுவதே எப்போதும் பாதுகாப்பான அடுத்த படியாகும்."
-        ),
-        "expander_label": "கருவி கருத்தில் கொண்ட அனைத்தையும் பார்க்க விரும்புகிறீர்களா?",
-        "language_label": "🌐 மொழி",
-        "care_tips_header": "🌿 இந்த புள்ளிக்கான பராமரிப்பு குறிப்புகள்",
-        "care_tips_note": (
-            "இவை அன்றாட பழக்கங்கள், சிகிச்சை அல்ல — இந்த புள்ளி எப்படி தெரிகிறது என்பதற்கு "
-            "ஏற்ப தயாரிக்கப்பட்டவை, இதனால் நீங்கள் இதை சிறப்பாக கவனித்துக் கொள்ளலாம்."
-        ),
-    },
-}
+# Free, no-API-key location services (OpenStreetMap)
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OSM_HEADERS = {"User-Agent": "SkinCheckerApp/1.0 (personal project)"}
 
-# ---------------------------------------------------------------------------
-# Per-class info, per language
+DERM_KEYWORDS = [
+    "dermatologist", "skin doctor", "skin specialist", "skin clinic",
+    "best doctor", "find a doctor", "recommend a doctor", "near me",
+    "nearby clinic", "where can i", "where is the best",
+]
+
+# Everyday names and simple explanations — no medical jargon up front.
 # risk: "low" (usually nothing to worry about), "medium" (get it checked),
-#       "high" (see a doctor soon) — risk level itself doesn't change by
-#       language, only the wording does.
-# ---------------------------------------------------------------------------
-CLASS_RISK = {
-    "melanocytic_nevi": "low",
-    "benign_keratosis": "low",
-    "dermatofibroma": "low",
-    "vascular_lesion": "low",
-    "actinic_keratoses": "medium",
-    "basal_cell_carcinoma": "high",
-    "melanoma": "high",
-}
-
+#       "high" (see a doctor soon)
 CLASS_INFO = {
-    "en": {
-        "melanocytic_nevi": {
-            "simple_name": "A Normal Mole",
-            "explanation": "This looks like an everyday mole. Most people have several, and they're usually nothing to worry about.",
-        },
-        "benign_keratosis": {
-            "simple_name": "A Harmless Skin Patch",
-            "explanation": "This looks like a rough or scaly patch that many people get, especially as they get older or from years in the sun. It's usually harmless.",
-        },
-        "dermatofibroma": {
-            "simple_name": "A Harmless Bump",
-            "explanation": "This looks like a small, firm bump under the skin. These are common and not dangerous.",
-        },
-        "vascular_lesion": {
-            "simple_name": "A Blood Vessel Mark",
-            "explanation": "This looks like a mark caused by small blood vessels near the surface of the skin, like a birthmark. Usually harmless.",
-        },
-        "actinic_keratoses": {
-            "simple_name": "A Sun-Damaged Patch",
-            "explanation": "This looks like a rough, scaly patch caused by years of sun exposure. It's usually not an emergency, but it's a good idea to get it looked at, since it can sometimes turn into something more serious if ignored.",
-        },
-        "basal_cell_carcinoma": {
-            "simple_name": "A Spot That Needs a Doctor's Check",
-            "explanation": "This looks like it could be a common type of skin cancer. The good news: this type is usually slow-growing and very treatable, especially when caught early. It's important to get it checked.",
-        },
-        "melanoma": {
-            "simple_name": "A Spot That Needs Urgent Attention",
-            "explanation": "This looks like it could be a more serious type of skin condition that needs prompt medical attention. Please don't wait — get it checked by a doctor as soon as you can.",
-        },
+    "melanocytic_nevi": {
+        "simple_name": "A Normal Mole",
+        "explanation": "This looks like an everyday mole. Most people have several, and they're usually nothing to worry about.",
+        "risk": "low",
     },
-    "hi": {
-        "melanocytic_nevi": {
-            "simple_name": "एक सामान्य तिल",
-            "explanation": "यह एक आम तिल जैसा लगता है। ज़्यादातर लोगों के शरीर पर कई तिल होते हैं, और आमतौर पर इनसे चिंता की कोई बात नहीं होती।",
-        },
-        "benign_keratosis": {
-            "simple_name": "एक हानिरहित त्वचा धब्बा",
-            "explanation": "यह एक खुरदरा या पपड़ीदार धब्बा जैसा लगता है, जो कई लोगों को उम्र बढ़ने या धूप में ज़्यादा समय बिताने से होता है। यह आमतौर पर हानिरहित होता है।",
-        },
-        "dermatofibroma": {
-            "simple_name": "एक हानिरहित गांठ",
-            "explanation": "यह त्वचा के नीचे एक छोटी, सख्त गांठ जैसा लगता है। ये आम हैं और खतरनाक नहीं होतीं।",
-        },
-        "vascular_lesion": {
-            "simple_name": "एक रक्त-वाहिका का निशान",
-            "explanation": "यह त्वचा की सतह के पास मौजूद छोटी रक्त वाहिकाओं की वजह से बना निशान जैसा लगता है, जैसे कोई जन्मचिह्न। आमतौर पर हानिरहित।",
-        },
-        "actinic_keratoses": {
-            "simple_name": "धूप से क्षतिग्रस्त धब्बा",
-            "explanation": "यह कई सालों की धूप के कारण बना खुरदरा, पपड़ीदार धब्बा जैसा लगता है। यह आमतौर पर आपातकालीन स्थिति नहीं है, लेकिन इसे दिखवाना अच्छा रहेगा, क्योंकि अनदेखा करने पर यह कभी-कभी गंभीर रूप ले सकता है।",
-        },
-        "basal_cell_carcinoma": {
-            "simple_name": "ऐसा निशान जिसे डॉक्टर को दिखाना ज़रूरी है",
-            "explanation": "यह त्वचा कैंसर के एक सामान्य प्रकार जैसा लग सकता है। अच्छी बात यह है: यह प्रकार आमतौर पर धीरे-धीरे बढ़ता है और जल्दी पकड़े जाने पर इसका इलाज आसानी से हो सकता है। इसे जांच करवाना ज़रूरी है।",
-        },
-        "melanoma": {
-            "simple_name": "ऐसा निशान जिस पर तुरंत ध्यान देना ज़रूरी है",
-            "explanation": "यह त्वचा की एक अधिक गंभीर स्थिति जैसा लग सकता है, जिस पर तुरंत डॉक्टरी ध्यान देने की ज़रूरत है। कृपया इंतज़ार न करें — जितनी जल्दी हो सके डॉक्टर से जांच करवाएं।",
-        },
+    "benign_keratosis": {
+        "simple_name": "A Harmless Skin Patch",
+        "explanation": "This looks like a rough or scaly patch that many people get, especially as they get older or from years in the sun. It's usually harmless.",
+        "risk": "low",
     },
-    "te": {
-        "melanocytic_nevi": {
-            "simple_name": "సాధారణ మచ్చ (మోల్)",
-            "explanation": "ఇది ఒక సాధారణ మచ్చలా కనిపిస్తోంది. చాలా మందికి ఇలాంటి మచ్చలు ఉంటాయి, ఇవి సాధారణంగా ఆందోళన కలిగించవు.",
-        },
-        "benign_keratosis": {
-            "simple_name": "హానిచేయని చర్మ మచ్చ",
-            "explanation": "ఇది వయసు పెరగడం వల్ల లేదా ఎక్కువ కాలం ఎండలో ఉండటం వల్ల చాలామందికి వచ్చే గరుకైన లేదా పొట్టు లాంటి మచ్చగా కనిపిస్తోంది. ఇది సాధారణంగా హానిచేయనిది.",
-        },
-        "dermatofibroma": {
-            "simple_name": "హానిచేయని గడ్డ",
-            "explanation": "ఇది చర్మం కింద ఉన్న చిన్న, గట్టి గడ్డలా కనిపిస్తోంది. ఇవి సాధారణం మరియు ప్రమాదకరం కావు.",
-        },
-        "vascular_lesion": {
-            "simple_name": "రక్తనాళాల గుర్తు",
-            "explanation": "ఇది చర్మం ఉపరితలం దగ్గర ఉన్న చిన్న రక్తనాళాల వల్ల ఏర్పడిన గుర్తులా కనిపిస్తోంది, పుట్టుమచ్చ లాగా. సాధారణంగా హానిచేయనిది.",
-        },
-        "actinic_keratoses": {
-            "simple_name": "ఎండ వల్ల దెబ్బతిన్న మచ్చ",
-            "explanation": "ఇది చాలా సంవత్సరాల ఎండ వల్ల వచ్చిన గరుకైన, పొట్టు లాంటి మచ్చగా కనిపిస్తోంది. ఇది సాధారణంగా అత్యవసరం కాదు, కానీ నిర్లక్ష్యం చేస్తే ఇది కొన్నిసార్లు మరింత తీవ్రంగా మారవచ్చు కాబట్టి దీన్ని పరీక్షించుకోవడం మంచిది.",
-        },
-        "basal_cell_carcinoma": {
-            "simple_name": "డాక్టర్ పరీక్ష అవసరమైన మచ్చ",
-            "explanation": "ఇది ఒక సాధారణ రకమైన చర్మ క్యాన్సర్‌లా కనిపించవచ్చు. మంచి విషయం ఏమిటంటే: ఇది సాధారణంగా నెమ్మదిగా పెరుగుతుంది మరియు ముందుగా గుర్తిస్తే సులభంగా చికిత్స చేయవచ్చు. దీన్ని పరీక్షించుకోవడం ముఖ్యం.",
-        },
-        "melanoma": {
-            "simple_name": "తక్షణ శ్రద్ధ అవసరమైన మచ్చ",
-            "explanation": "ఇది తక్షణ వైద్య సహాయం అవసరమైన మరింత తీవ్రమైన చర్మ పరిస్థితిలా కనిపించవచ్చు. దయచేసి ఆలస్యం చేయకండి — వీలైనంత త్వరగా డాక్టర్‌తో పరీక్షించుకోండి.",
-        },
+    "dermatofibroma": {
+        "simple_name": "A Harmless Bump",
+        "explanation": "This looks like a small, firm bump under the skin. These are common and not dangerous.",
+        "risk": "low",
     },
-    "ta": {
-        "melanocytic_nevi": {
-            "simple_name": "ஒரு சாதாரண மச்சம்",
-            "explanation": "இது ஒரு அன்றாட மச்சம் போல தெரிகிறது. பெரும்பாலான மக்களுக்கு பல மச்சங்கள் இருக்கும், அவை பொதுவாக கவலைப்பட வேண்டியதில்லை.",
-        },
-        "benign_keratosis": {
-            "simple_name": "தீங்கற்ற தோல் திட்டு",
-            "explanation": "இது வயதாகும்போது அல்லது நீண்ட காலம் வெயிலில் இருப்பதால் பலருக்கும் ஏற்படும் கரடுமுரடான அல்லது செதில் போன்ற திட்டு போல தெரிகிறது. இது பொதுவாக தீங்கற்றது.",
-        },
-        "dermatofibroma": {
-            "simple_name": "தீங்கற்ற கட்டி",
-            "explanation": "இது தோலுக்கு அடியில் உள்ள சிறிய, திடமான கட்டி போல தெரிகிறது. இவை பொதுவானவை மற்றும் ஆபத்தானவை அல்ல.",
-        },
-        "vascular_lesion": {
-            "simple_name": "இரத்த நாள அடையாளம்",
-            "explanation": "இது தோலின் மேற்பரப்புக்கு அருகில் உள்ள சிறிய இரத்த நாளங்களால் ஏற்பட்ட அடையாளம் போல தெரிகிறது, பிறப்பு மச்சம் போல. பொதுவாக தீங்கற்றது.",
-        },
-        "actinic_keratoses": {
-            "simple_name": "வெயிலால் பாதிக்கப்பட்ட திட்டு",
-            "explanation": "இது பல ஆண்டுகள் வெயிலில் இருந்ததால் ஏற்பட்ட கரடுமுரடான, செதில் போன்ற திட்டு போல தெரிகிறது. இது பொதுவாக அவசரநிலை அல்ல, ஆனால் இதை பரிசோதிப்பது நல்லது, ஏனெனில் புறக்கணித்தால் இது சில நேரங்களில் மேலும் தீவிரமாக மாறலாம்.",
-        },
-        "basal_cell_carcinoma": {
-            "simple_name": "மருத்துவர் பரிசோதனை தேவைப்படும் புள்ளி",
-            "explanation": "இது ஒரு பொதுவான வகை சரும புற்றுநோயாக இருக்கலாம். நல்ல செய்தி என்னவென்றால்: இந்த வகை பொதுவாக மெதுவாக வளரும், மேலும் ஆரம்பத்திலேயே கண்டறிந்தால் எளிதில் குணப்படுத்தக்கூடியது. இதை பரிசோதிப்பது முக்கியம்.",
-        },
-        "melanoma": {
-            "simple_name": "உடனடி கவனம் தேவைப்படும் புள்ளி",
-            "explanation": "இது உடனடி மருத்துவ கவனம் தேவைப்படும் மிகவும் தீவிரமான சரும நிலையாக இருக்கலாம். தயவுசெய்து காத்திருக்க வேண்டாம் — முடிந்தவரை விரைவில் மருத்துவரிடம் பரிசோதனை செய்யுங்கள்.",
-        },
+    "vascular_lesion": {
+        "simple_name": "A Blood Vessel Mark",
+        "explanation": "This looks like a mark caused by small blood vessels near the surface of the skin, like a birthmark. Usually harmless.",
+        "risk": "low",
+    },
+    "actinic_keratoses": {
+        "simple_name": "A Sun-Damaged Patch",
+        "explanation": "This looks like a rough, scaly patch caused by years of sun exposure. It's usually not an emergency, but it's a good idea to get it looked at, since it can sometimes turn into something more serious if ignored.",
+        "risk": "medium",
+    },
+    "basal_cell_carcinoma": {
+        "simple_name": "A Spot That Needs a Doctor's Check",
+        "explanation": "This looks like it could be a common type of skin cancer. The good news: this type is usually slow-growing and very treatable, especially when caught early. It's important to get it checked.",
+        "risk": "high",
+    },
+    "melanoma": {
+        "simple_name": "A Spot That Needs Urgent Attention",
+        "explanation": "This looks like it could be a more serious type of skin condition that needs prompt medical attention. Please don't wait — get it checked by a doctor as soon as you can.",
+        "risk": "high",
     },
 }
 
 RISK_STYLE = {
-    "en": {
-        "low": {"emoji": "🟢", "banner_word": "Likely Low Concern"},
-        "medium": {"emoji": "🟠", "banner_word": "Worth checking"},
-        "high": {"emoji": "🔴", "banner_word": "Please see a doctor"},
-    },
-    "hi": {
-        "low": {"emoji": "🟢", "banner_word": "संभवतः चिंता की बात नहीं"},
-        "medium": {"emoji": "🟠", "banner_word": "जांच कराना बेहतर होगा"},
-        "high": {"emoji": "🔴", "banner_word": "कृपया डॉक्टर से मिलें"},
-    },
-    "te": {
-        "low": {"emoji": "🟢", "banner_word": "పెద్దగా ఆందోళన అక్కర్లేదు"},
-        "medium": {"emoji": "🟠", "banner_word": "పరీక్షించుకోవడం మంచిది"},
-        "high": {"emoji": "🔴", "banner_word": "దయచేసి డాక్టర్‌ను సంప్రదించండి"},
-    },
-    "ta": {
-        "low": {"emoji": "🟢", "banner_word": "பெரிதாக கவலைப்பட வேண்டாம்"},
-        "medium": {"emoji": "🟠", "banner_word": "பரிசோதிப்பது நல்லது"},
-        "high": {"emoji": "🔴", "banner_word": "தயவுசெய்து மருத்துவரை அணுகவும்"},
-    },
-}
-
-CONFIDENCE_WORDS = {
-    "en": {
-        0.75: "pretty sure",
-        0.5: "fairly confident",
-        0.3: "somewhat confident",
-        0.0: "not very confident",
-    },
-    "hi": {
-        0.75: "काफी हद तक निश्चित",
-        0.5: "अच्छे-खासे आश्वस्त",
-        0.3: "थोड़े आश्वस्त",
-        0.0: "बहुत आश्वस्त नहीं",
-    },
-    "te": {
-        0.75: "చాలా వరకు ఖచ్చితంగా",
-        0.5: "బాగా నమ్మకంగా",
-        0.3: "కొంతవరకు నమ్మకంగా",
-        0.0: "పెద్దగా నమ్మకంగా లేము",
-    },
-    "ta": {
-        0.75: "மிகவும் உறுதியாக",
-        0.5: "நல்ல அளவு நம்பிக்கையுடன்",
-        0.3: "ஓரளவு நம்பிக்கையுடன்",
-        0.0: "அதிக நம்பிக்கை இல்லை",
-    },
-}
-
-
-# ---------------------------------------------------------------------------
-# Care tips — PER CLASS, per language.
-# Only used for "low" risk results (see main()), and picked by the model's
-# actual top predicted class, so a mole gets mole-appropriate tips, a
-# vascular mark gets different tips, etc. GENERAL_CARE_TIPS is a fallback
-# only, for the rare case a class name isn't found in this map.
-# ---------------------------------------------------------------------------
-CLASS_CARE_TIPS = {
-    "en": {
-        "melanocytic_nevi": [
-            "🔍 Do a monthly self-check using the ABCDE rule: Asymmetry, Border irregularity, Color changes, Diameter growth, and Evolving over time.",
-            "☀️ Protect it from sunburn with SPF 30+ sunscreen or clothing — sun exposure is the main thing that can cause a mole to change.",
-            "✋ Avoid picking, scratching, or repeatedly rubbing the mole (e.g., from tight clothing or jewelry).",
-            "📸 Photograph it today with something for scale (like a coin) next to it, so you can compare later.",
-            "🩹 If it ever bleeds without an injury, or suddenly itches persistently, get it looked at.",
-        ],
-        "benign_keratosis": [
-            "🧴 Moisturize the area regularly — a fragrance-free, thick moisturizer helps keep rough patches from cracking.",
-            "🚫 Resist the urge to pick, scratch, or peel off the flaky surface; this can cause irritation, bleeding, or infection.",
-            "☀️ Use sunscreen on the patch and surrounding skin, since sun exposure is linked to these forming.",
-            "🧼 Gently exfoliate with a mild cleanser rather than scrubbing hard, if it feels rough.",
-            "👀 It generally doesn't need treatment, but if it suddenly grows quickly, changes color unevenly, or becomes tender, have a doctor take a look.",
-        ],
-        "dermatofibroma": [
-            "✋ Avoid shaving directly over the bump or bumping it hard — these can bleed more than expected because of fibrous tissue underneath.",
-            "🧴 Keep the surrounding skin moisturized; the bump itself usually needs no special product.",
-            "🚫 Don't try to squeeze or pop it — it isn't a cyst or pimple, and it won't drain.",
-            "🩹 If it becomes painful, changes shape, or starts growing noticeably, mention it at your next doctor visit.",
-            "👕 If it's in a spot that rubs against clothing, a soft bandage can protect it from friction.",
-        ],
-        "vascular_lesion": [
-            "☀️ Use sunscreen over it, as sun exposure can sometimes make these marks more noticeable.",
-            "✋ Avoid friction or trauma to the area (like tight straps or repeated scratching), since these are made of small blood vessels and can bleed more easily if injured.",
-            "🩹 If it starts bleeding easily, grows quickly, or changes color, get it checked.",
-            "🧴 No special treatment is usually needed — plain moisturizer is fine if the skin around it feels dry.",
-            "📸 Take a reference photo now so you can tell if its size or color changes over the months ahead.",
-        ],
-    },
-    "hi": {
-        "melanocytic_nevi": [
-            "🔍 महीने में एक बार ABCDE नियम से खुद जांच करें: विषमता (Asymmetry), असमान किनारे (Border), रंग में बदलाव (Color), आकार बढ़ना (Diameter), और समय के साथ बदलाव (Evolving)।",
-            "☀️ इसे धूप की जलन से बचाने के लिए SPF 30+ सनस्क्रीन लगाएं या कपड़ों से ढकें — धूप ही मुख्य वजह है जिससे तिल में बदलाव आ सकता है।",
-            "✋ तिल को खुजलाने, नोचने या बार-बार रगड़ने (जैसे तंग कपड़े या गहनों से) से बचें।",
-            "📸 आज ही इसकी फोटो लें, साथ में कोई सिक्का रखकर, ताकि बाद में आकार की तुलना कर सकें।",
-            "🩹 अगर बिना किसी चोट के यह कभी खून बहाए, या अचानक लगातार खुजली होने लगे, तो इसे दिखवाएं।",
-        ],
-        "benign_keratosis": [
-            "🧴 इस जगह को नियमित रूप से नमीयुक्त रखें — बिना खुशबू वाला गाढ़ा मॉइस्चराइज़र खुरदरे धब्बे को फटने से बचाने में मदद करता है।",
-            "🚫 इसे नोचने, खुजलाने या परतदार सतह को छीलने से बचें; इससे जलन, खून बहना या संक्रमण हो सकता है।",
-            "☀️ धब्बे और उसके आस-पास की त्वचा पर सनस्क्रीन लगाएं, क्योंकि धूप इनके बनने से जुड़ी होती है।",
-            "🧼 अगर यह खुरदरा महसूस हो, तो ज़ोर से रगड़ने के बजाय हल्के क्लींज़र से धीरे से साफ़ करें।",
-            "👀 आमतौर पर इसे इलाज की ज़रूरत नहीं होती, लेकिन अगर यह अचानक तेज़ी से बढ़े, असमान रूप से रंग बदले, या दर्द करने लगे, तो डॉक्टर को दिखाएं।",
-        ],
-        "dermatofibroma": [
-            "✋ गांठ के ऊपर सीधे शेव करने या इसे ज़ोर से टकराने से बचें — नीचे मौजूद रेशेदार ऊतक की वजह से यह उम्मीद से ज़्यादा खून बहा सकती है।",
-            "🧴 आस-पास की त्वचा को नमीयुक्त रखें; गांठ को खुद किसी खास उत्पाद की ज़रूरत नहीं होती।",
-            "🚫 इसे दबाने या फोड़ने की कोशिश न करें — यह कोई सिस्ट या फुंसी नहीं है, और यह निकलेगी नहीं।",
-            "🩹 अगर यह दर्द करने लगे, आकार बदले, या स्पष्ट रूप से बढ़ने लगे, तो अपने अगले डॉक्टर विज़िट में इसका ज़िक्र करें।",
-            "👕 अगर यह ऐसी जगह है जो कपड़ों से रगड़ खाती है, तो एक नरम पट्टी इसे रगड़ से बचा सकती है।",
-        ],
-        "vascular_lesion": [
-            "☀️ इसके ऊपर सनस्क्रीन लगाएं, क्योंकि धूप कभी-कभी इन निशानों को और स्पष्ट बना सकती है।",
-            "✋ इस जगह पर रगड़ या चोट लगने से बचें (जैसे तंग पट्टियां या बार-बार खुजलाना), क्योंकि ये छोटी रक्त वाहिकाओं से बनी होती हैं और चोट लगने पर आसानी से खून बहा सकती हैं।",
-            "🩹 अगर इससे आसानी से खून बहने लगे, यह तेज़ी से बढ़े, या रंग बदले, तो जांच करवाएं।",
-            "🧴 आमतौर पर किसी खास इलाज की ज़रूरत नहीं होती — अगर आस-पास की त्वचा सूखी महसूस हो तो सामान्य मॉइस्चराइज़र ठीक है।",
-            "📸 अभी एक संदर्भ फोटो लें ताकि आने वाले महीनों में इसके आकार या रंग में बदलाव पता चल सके।",
-        ],
-    },
-    "te": {
-        "melanocytic_nevi": [
-            "🔍 నెలకు ఒకసారి ABCDE నియమంతో స్వీయ పరిశీలన చేయండి: అసమానత (Asymmetry), అసమాన అంచులు (Border), రంగు మార్పులు (Color), పరిమాణం పెరగడం (Diameter), మరియు కాలక్రమేణా మారడం (Evolving).",
-            "☀️ SPF 30+ సన్‌స్క్రీన్ లేదా దుస్తులతో దీన్ని ఎండ నుండి రక్షించండి — మచ్చ మారడానికి ప్రధాన కారణం ఎండకు గురికావడమే.",
-            "✋ మచ్చను గోకడం, రుద్దడం లేదా (బిగుతైన బట్టలు లేదా నగలతో) పదేపదే రాపిడికి గురిచేయడం మానుకోండి.",
-            "📸 పోల్చి చూసుకోవడానికి, ఈరోజే దాని పక్కన ఒక నాణెం పెట్టి ఫోటో తీయండి.",
-            "🩹 గాయం లేకుండా ఇది రక్తస్రావం అయితే, లేదా అకస్మాత్తుగా నిరంతరం దురద పెడితే, పరీక్షించుకోండి.",
-        ],
-        "benign_keratosis": [
-            "🧴 ఆ ప్రాంతాన్ని క్రమం తప్పకుండా తేమగా ఉంచండి — సువాసన లేని మందపాటి మాయిశ్చరైజర్ గరుకైన మచ్చ పగలకుండా సహాయపడుతుంది.",
-            "🚫 పొట్టు లాంటి ఉపరితలాన్ని గోకడం, రుద్దడం లేదా ఒలవడం మానుకోండి; దీనివల్ల చికాకు, రక్తస్రావం లేదా ఇన్ఫెక్షన్ రావచ్చు.",
-            "☀️ మచ్చ మీద మరియు చుట్టుపక్కల చర్మంపై సన్‌స్క్రీన్ వాడండి, ఎందుకంటే ఎండ వీటి ఏర్పాటుకు సంబంధించినది.",
-            "🧼 ఇది గరుకుగా అనిపిస్తే, గట్టిగా రుద్దే బదులు తేలికపాటి క్లెన్సర్‌తో మెల్లగా శుభ్రం చేయండి.",
-            "👀 దీనికి సాధారణంగా చికిత్స అవసరం లేదు, కానీ ఇది అకస్మాత్తుగా వేగంగా పెరిగినా, అసమానంగా రంగు మారినా, లేదా నొప్పిగా అనిపించినా, డాక్టర్‌ను సంప్రదించండి.",
-        ],
-        "dermatofibroma": [
-            "✋ గడ్డ మీద నేరుగా షేవ్ చేయడం లేదా గట్టిగా తాకడం మానుకోండి — దాని కింద ఉన్న ఫైబరస్ కణజాలం వల్ల ఇది ఊహించిన దానికంటే ఎక్కువ రక్తస్రావం కావచ్చు.",
-            "🧴 చుట్టుపక్కల చర్మాన్ని తేమగా ఉంచండి; గడ్డకు స్వయంగా ప్రత్యేక ఉత్పత్తి అవసరం లేదు.",
-            "🚫 దీన్ని నొక్కి పిండటానికి ప్రయత్నించవద్దు — ఇది సిస్ట్ లేదా మొటిమ కాదు, మరియు ఇది బయటకు రాదు.",
-            "🩹 ఇది నొప్పిగా మారితే, ఆకారం మారితే, లేదా గణనీయంగా పెరగడం మొదలైతే, మీ తదుపరి డాక్టర్ సందర్శనలో దీని గురించి చెప్పండి.",
-            "👕 ఇది బట్టలతో రాపిడికి గురయ్యే ప్రదేశంలో ఉంటే, మృదువైన బ్యాండేజ్ దీన్ని రాపిడి నుండి రక్షించగలదు.",
-        ],
-        "vascular_lesion": [
-            "☀️ దీని మీద సన్‌స్క్రీన్ వాడండి, ఎందుకంటే ఎండ కొన్నిసార్లు ఈ గుర్తులను మరింత స్పష్టంగా చేయగలదు.",
-            "✋ ఈ ప్రాంతంపై రాపిడి లేదా గాయం (బిగుతైన పట్టీలు లేదా పదేపదే గోకడం వంటివి) రాకుండా చూసుకోండి, ఎందుకంటే ఇవి చిన్న రక్తనాళాలతో ఏర్పడతాయి మరియు గాయమైతే సులభంగా రక్తస్రావం కావచ్చు.",
-            "🩹 ఇది సులభంగా రక్తస్రావం కావడం మొదలుపెడితే, వేగంగా పెరిగితే, లేదా రంగు మారితే, పరీక్షించుకోండి.",
-            "🧴 సాధారణంగా ప్రత్యేక చికిత్స అవసరం లేదు — చుట్టుపక్కల చర్మం పొడిగా అనిపిస్తే సాధారణ మాయిశ్చరైజర్ సరిపోతుంది.",
-            "📸 రాబోయే నెలల్లో దీని పరిమాణం లేదా రంగు మారుతుందో లేదో చెప్పగలిగేలా ఇప్పుడే ఒక రిఫరెన్స్ ఫోటో తీసుకోండి.",
-        ],
-    },
-    "ta": {
-        "melanocytic_nevi": [
-            "🔍 மாதம் ஒருமுறை ABCDE விதியைப் பயன்படுத்தி சுயபரிசோதனை செய்யுங்கள்: சமச்சீரின்மை (Asymmetry), ஒழுங்கற்ற விளிம்பு (Border), நிற மாற்றங்கள் (Color), அளவு அதிகரிப்பு (Diameter), காலப்போக்கில் மாறுதல் (Evolving).",
-            "☀️ SPF 30+ சன்ஸ்கிரீன் அல்லது ஆடைகள் மூலம் இதை வெயிலில் இருந்து பாதுகாக்கவும் — வெயில் பட வேண்டியதே மச்சம் மாறுவதற்கு முக்கிய காரணம்.",
-            "✋ மச்சத்தை கீறுவது, தேய்ப்பது அல்லது (இறுக்கமான ஆடைகள் அல்லது நகைகளால்) மீண்டும் மீண்டும் தேய்க்கப்படுவதைத் தவிர்க்கவும்.",
-            "📸 ஒப்பிட்டு பார்ப்பதற்காக, இன்றே அதன் அருகில் ஒரு நாணயத்தை வைத்து புகைப்படம் எடுக்கவும்.",
-            "🩹 காயம் இல்லாமல் இது ரத்தம் வந்தால், அல்லது திடீரென தொடர்ந்து அரிப்பு ஏற்பட்டால், பரிசோதிக்கவும்.",
-        ],
-        "benign_keratosis": [
-            "🧴 அந்த பகுதியை தொடர்ந்து ஈரப்பதமாக வைத்திருங்கள் — வாசனை இல்லாத அடர்த்தியான மாய்ஸ்சரைசர் கரடுமுரடான திட்டு வெடிக்காமல் இருக்க உதவும்.",
-            "🚫 செதில் போன்ற மேற்பரப்பை கீறுவது, தேய்ப்பது அல்லது உரிப்பதைத் தவிர்க்கவும்; இது எரிச்சல், ரத்தப்போக்கு அல்லது தொற்றுக்கு வழிவகுக்கும்.",
-            "☀️ திட்டு மற்றும் அதைச் சுற்றியுள்ள சருமத்தில் சன்ஸ்கிரீன் பயன்படுத்தவும், ஏனெனில் வெயில் இவை ஏற்படுவதற்கு தொடர்புடையது.",
-            "🧼 இது கரடுமுரடாக இருந்தால், கடினமாக தேய்ப்பதற்கு பதிலாக மென்மையான க்ளென்சரால் மெதுவாக சுத்தம் செய்யுங்கள்.",
-            "👀 இதற்கு பொதுவாக சிகிச்சை தேவையில்லை, ஆனால் இது திடீரென வேகமாக வளர்ந்தால், சமமற்ற முறையில் நிறம் மாறினால், அல்லது வலியை ஏற்படுத்தினால், மருத்துவரிடம் காட்டவும்.",
-        ],
-        "dermatofibroma": [
-            "✋ கட்டியின் மேல் நேரடியாக ஷேவ் செய்வது அல்லது கடினமாக மோதுவதைத் தவிர்க்கவும் — அதற்கு அடியில் உள்ள இழை திசு காரணமாக இது எதிர்பார்த்ததை விட அதிகமாக ரத்தம் வரலாம்.",
-            "🧴 சுற்றியுள்ள சருமத்தை ஈரப்பதமாக வைத்திருங்கள்; கட்டிக்கு தனியாக எந்த தயாரிப்பும் தேவையில்லை.",
-            "🚫 இதை அழுத்தி வெளியேற்ற முயற்சிக்காதீர்கள் — இது ஒரு சிஸ்ட் அல்லது பரு அல்ல, மேலும் இது வெளியேறாது.",
-            "🩹 இது வலியை ஏற்படுத்தினால், வடிவம் மாறினால், அல்லது கவனிக்கத்தக்க அளவில் வளர ஆரம்பித்தால், உங்கள் அடுத்த மருத்துவர் வருகையில் இதைப் பற்றி கூறுங்கள்.",
-            "👕 இது ஆடைகளுடன் உராயும் இடத்தில் இருந்தால், ஒரு மென்மையான கட்டு இதை உராய்விலிருந்து பாதுகாக்கும்.",
-        ],
-        "vascular_lesion": [
-            "☀️ இதன் மேல் சன்ஸ்கிரீன் பயன்படுத்துங்கள், ஏனெனில் வெயில் சில நேரங்களில் இந்த அடையாளங்களை மேலும் தெளிவாக்கும்.",
-            "✋ இந்த பகுதியில் உராய்வு அல்லது காயத்தை (இறுக்கமான பட்டைகள் அல்லது மீண்டும் மீண்டும் கீறுதல் போன்றவை) தவிர்க்கவும், ஏனெனில் இவை சிறிய இரத்த நாளங்களால் ஆனவை, காயமடைந்தால் எளிதில் ரத்தம் வரலாம்.",
-            "🩹 இது எளிதாக ரத்தம் வர ஆரம்பித்தால், வேகமாக வளர்ந்தால், அல்லது நிறம் மாறினால், பரிசோதிக்கவும்.",
-            "🧴 பொதுவாக சிறப்பு சிகிச்சை தேவையில்லை — சுற்றியுள்ள சருமம் வறண்டதாக இருந்தால் சாதாரண மாய்ஸ்சரைசர் போதுமானது.",
-            "📸 வரும் மாதங்களில் அதன் அளவு அல்லது நிறம் மாறுகிறதா என்று சொல்ல முடியும்படி இப்போதே ஒரு குறிப்பு புகைப்படத்தை எடுத்துக் கொள்ளுங்கள்.",
-        ],
-    },
-}
-
-# Fallback list, used only if a predicted class isn't found in CLASS_CARE_TIPS above.
-GENERAL_CARE_TIPS = {
-    "en": [
-        "☀️ Use sunscreen (SPF 30+) daily, and wear a hat or cover up during 10am–4pm when the sun is strongest.",
-        "🧴 Keep skin moisturized to help it stay healthy.",
-        "📸 Take a photo of the spot today so you can easily notice if it changes size, shape, or color later.",
-    ],
-    "hi": [
-        "☀️ रोज़ाना सनस्क्रीन (SPF 30+) लगाएं, और सुबह 10 बजे से शाम 4 बजे तक टोपी पहनें या शरीर ढककर रखें।",
-        "🧴 त्वचा को स्वस्थ रखने के लिए इसे नमीयुक्त रखें।",
-        "📸 आज ही इस निशान की एक फोटो लें, ताकि बाद में बदलाव पहचान सकें।",
-    ],
-    "te": [
-        "☀️ ప్రతిరోజూ సన్‌స్క్రీన్ (SPF 30+) వాడండి, ఎండ బలంగా ఉండే ఉదయం 10 నుండి సాయంత్రం 4 గంటల మధ్య టోపీ ధరించండి.",
-        "🧴 చర్మాన్ని ఆరోగ్యంగా ఉంచుకోవడానికి తేమగా ఉంచుకోండి.",
-        "📸 ఈ మచ్చ యొక్క ఫోటోను ఈరోజే తీసుకోండి.",
-    ],
-    "ta": [
-        "☀️ தினமும் சன்ஸ்கிரீன் (SPF 30+) பயன்படுத்தவும், வெயில் அதிகமாக இருக்கும் நேரத்தில் தொப்பி அணியவும்.",
-        "🧴 சருமத்தை ஆரோக்கியமாக வைத்திருக்க ஈரப்பதமாக வைத்திருங்கள்.",
-        "📸 இந்த புள்ளியின் புகைப்படத்தை இன்றே எடுத்துக் கொள்ளுங்கள்.",
-    ],
+    "low": {"emoji": "🟢", "banner_word": "Looks Okay"},
+    "medium": {"emoji": "🟠", "banner_word": "Worth checking"},
+    "high": {"emoji": "🔴", "banner_word": "Please see a doctor"},
 }
 
 
@@ -537,102 +107,614 @@ def preprocess(image: Image.Image) -> np.ndarray:
     return np.expand_dims(arr, axis=0)
 
 
-def confidence_words(prob: float, lang: str) -> str:
+def confidence_words(prob: float) -> str:
     """Turn a raw probability into a plain-language confidence phrase."""
-    words = CONFIDENCE_WORDS[lang]
     if prob >= 0.75:
-        return words[0.75]
+        return "pretty sure"
     if prob >= 0.5:
-        return words[0.5]
+        return "fairly confident"
     if prob >= 0.3:
-        return words[0.3]
-    return words[0.0]
+        return "somewhat confident"
+    return "not very confident"
 
 
-def care_tips_for(top_class: str, lang: str):
-    """Return care tips specific to the predicted class, falling back to
-    a short general list only if the class isn't in our per-class map."""
-    return CLASS_CARE_TIPS.get(lang, {}).get(top_class, GENERAL_CARE_TIPS[lang])
+def is_asking_for_dermatologist(question: str) -> bool:
+    q = question.lower()
+    return any(kw in q for kw in DERM_KEYWORDS)
+
+
+def geocode_location(place_name: str):
+    """Turn a city/area name into (lat, lon) using OpenStreetMap's free
+    Nominatim geocoding service. Returns None if not found."""
+    try:
+        resp = requests.get(
+            NOMINATIM_URL,
+            params={"q": place_name, "format": "json", "limit": 1},
+            headers=OSM_HEADERS,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        results = resp.json()
+        if not results:
+            return None
+        return float(results[0]["lat"]), float(results[0]["lon"])
+    except requests.exceptions.RequestException:
+        return None
+
+
+def find_dermatologists_nearby(place_name: str, radius_km: float = 15, limit: int = 6):
+    """Find real nearby dermatologists/skin clinics using OpenStreetMap
+    data (free, no API key). Returns a list of dicts, or None on failure."""
+    coords = geocode_location(place_name)
+    if coords is None:
+        return None
+    lat, lon = coords
+    radius_m = int(radius_km * 1000)
+
+    query = f"""
+    [out:json][timeout:25];
+    (
+      node["healthcare:speciality"~"dermat", i](around:{radius_m},{lat},{lon});
+      node["healthcare"="doctor"]["healthcare:speciality"~"dermat", i](around:{radius_m},{lat},{lon});
+      node["amenity"="doctors"]["healthcare:speciality"~"dermat", i](around:{radius_m},{lat},{lon});
+      node["amenity"="clinic"]["healthcare:speciality"~"dermat", i](around:{radius_m},{lat},{lon});
+      node["amenity"~"clinic|doctors|hospital"]["name"~"skin|derma", i](around:{radius_m},{lat},{lon});
+      node["healthcare"]["name"~"skin|derma", i](around:{radius_m},{lat},{lon});
+    );
+    out center {limit * 3};
+    """
+    try:
+        resp = requests.post(
+            OVERPASS_URL, data={"data": query}, headers=OSM_HEADERS, timeout=30
+        )
+        resp.raise_for_status()
+        elements = resp.json().get("elements", [])
+    except requests.exceptions.RequestException:
+        return None
+
+    results = []
+    seen_names = set()
+    for el in elements:
+        tags = el.get("tags", {})
+        name = tags.get("name", "Unnamed clinic")
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        address_parts = [
+            tags.get("addr:housenumber", ""),
+            tags.get("addr:street", ""),
+            tags.get("addr:city", ""),
+        ]
+        address = " ".join(p for p in address_parts if p).strip()
+        results.append(
+            {
+                "name": name,
+                "address": address or "Address not listed in OpenStreetMap",
+                "lat": el.get("lat"),
+                "lon": el.get("lon"),
+            }
+        )
+        if len(results) >= limit:
+            break
+    return results
+
+
+def google_maps_search_link(location: str) -> str:
+    """Build a plain Google Maps search URL — no API key needed, since it's
+    just a link the user's browser opens."""
+    query = f"dermatologist near {location}"
+    encoded = requests.utils.quote(query)
+    return f"https://www.google.com/maps/search/{encoded}"
+
+
+def answer_dermatologist_question(location: str):
+    """Build a factual (non-AI-generated) answer listing real nearby
+    dermatologists, so we never risk the local LLM inventing names.
+
+    Returns a (answer_text, clinics_list) tuple. clinics_list is None or []
+    when there's nothing to plot on a map.
+    """
+    if not location:
+        return (
+            "I can help you find nearby dermatologists — could you enter your "
+            "city or area in the **location box** above the chat first?",
+            None,
+        )
+
+    clinics = find_dermatologists_nearby(location)
+    maps_link = google_maps_search_link(location)
+
+    if clinics is None:
+        return (
+            "I couldn't reach the location lookup service right now (or your "
+            "location wasn't recognized). Please check your internet connection, "
+            "double-check the city/area spelling, or try this instead:\n\n"
+            f"🗺️ [Search dermatologists near {location} on Google Maps]({maps_link})",
+            None,
+        )
+
+    if not clinics:
+        return (
+            f"I couldn't find dermatologist listings near **{location}** in "
+            "OpenStreetMap's data — its coverage for Indian clinics is patchy. "
+            "Google Maps has much better listings for this, so here's a direct "
+            "search link instead:\n\n"
+            f"🗺️ [Search dermatologists near {location} on Google Maps]({maps_link})\n\n"
+            "You can also check Practo, Justdial, or your health insurer's directory "
+            "for verified specialists.",
+            None,
+        )
+
+    lines = [f"Here are some dermatologists/skin clinics found near **{location}**:\n"]
+    for c in clinics:
+        lines.append(f"- **{c['name']}** — {c['address']}")
+    lines.append(
+        f"\n🗺️ For a more complete list, you can also [search Google Maps directly]({maps_link})."
+    )
+    lines.append(
+        "\n📍 *This list comes from OpenStreetMap's community-maintained data and "
+        "may be incomplete or outdated. Please verify hours, availability, and "
+        "credentials directly with the clinic before visiting.*"
+    )
+    return "\n".join(lines), clinics
+
+
+def render_clinics_map(clinics):
+    """Show real clinic pins on an interactive map using Streamlit's
+    built-in st.map (no extra API key or library needed)."""
+    valid_points = [
+        {"lat": c["lat"], "lon": c["lon"]}
+        for c in clinics
+        if c.get("lat") is not None and c.get("lon") is not None
+    ]
+    if not valid_points:
+        return
+    df = pd.DataFrame(valid_points)
+    st.map(df, zoom=11, size=60, color="#A78BFA")
+
+
+def chat_with_ai(top_class, info, top_prob, chat_history, user_question):
+    """Send the user's question to a local Ollama model, with the photo
+    result as context so answers stay relevant to what was actually detected."""
+    system_prompt = (
+        "You are a friendly, plain-language assistant helping someone understand "
+        "the result of an AI skin-spot checker tool. Speak simply, warmly, and "
+        "avoid medical jargon. The tool detected the following for their photo:\n\n"
+        f"- Detected: {info.get('simple_name', top_class)}\n"
+        f"- Confidence: {top_prob*100:.0f}%\n"
+        f"- Explanation given to them: {info.get('explanation', '')}\n"
+        f"- Risk level: {info.get('risk', 'medium')}\n\n"
+        "Answer their questions about this result clearly and reassuringly where "
+        "appropriate, but ALWAYS make clear this tool is not a medical diagnosis "
+        "and a real doctor should examine anything concerning in person. Never "
+        "tell them to skip seeing a doctor. Keep answers short (2-4 sentences) "
+        "unless they ask for more detail. You do NOT know the user's real "
+        "location or any real clinic names — if asked to recommend a specific "
+        "doctor or clinic, say you can't verify real-world listings yourself."
+    )
+
+    messages = [{"role": "system", "content": system_prompt}]
+    messages += chat_history
+    messages.append({"role": "user", "content": user_question})
+
+    response = requests.post(
+        OLLAMA_URL,
+        json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
+        timeout=120,
+    )
+    response.raise_for_status()
+    return response.json()["message"]["content"]
+
+
+CUSTOM_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+    --card: #171225;
+    --card-line: rgba(180,140,255,0.14);
+    --ink: #F4F1FA;
+    --ink-dim: #B7AFC9;
+    --ink-mute: #8F87A3;
+    --violet: #A78BFA;
+    --violet-deep: #7F5AF0;
+    --teal: #2DD9C0;
+    --amber: #F5A623;
+    --danger: #FF6B6B;
+}
+
+html, body, [class*="css"] { font-family: 'Inter', sans-serif; color: var(--ink); }
+
+.stApp {
+    background: radial-gradient(circle at 25% -10%, #3B2360 0%, #120B1E 55%, #0A0710 100%);
+    background-attachment: fixed;
+}
+
+h1, h2, h3 { color: var(--ink) !important; font-weight: 600 !important; }
+p, span, label, .stMarkdown { color: var(--ink); }
+
+.app-hero {
+    background: var(--card);
+    border: 1px solid var(--card-line);
+    border-radius: 20px;
+    padding: 1.7rem 1.9rem;
+    margin-bottom: 1.2rem;
+    position: relative;
+    overflow: hidden;
+}
+.app-hero-title { font-size: 1.6rem; font-weight: 600; color: var(--ink); margin: 0 0 0.3rem; position: relative; }
+.app-hero-sub { font-size: 0.9rem; color: var(--ink-dim); max-width: 500px; line-height: 1.5; position: relative; }
+
+.app-card {
+    background: var(--card);
+    border: 1px solid var(--card-line);
+    border-radius: 18px;
+    padding: 1.3rem 1.5rem;
+    margin-bottom: 1.1rem;
+}
+
+.ring-wrap { display: flex; align-items: center; gap: 1.2rem; margin-bottom: 1rem; }
+.ring { position: relative; width: 80px; height: 80px; border-radius: 50%; }
+.ring-inner {
+    position: absolute; top: 8px; left: 8px; width: 64px; height: 64px;
+    border-radius: 50%; background: var(--card);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+}
+
+.risk-meter-wrap { margin: 0.6rem 0 1.1rem 0; }
+.risk-meter-track {
+    position: relative; height: 8px; border-radius: 999px;
+    background: linear-gradient(90deg, var(--teal) 0 33%, var(--violet) 33% 66%, var(--danger) 66% 100%);
+}
+.risk-meter-marker {
+    position: absolute; top: -5px; width: 18px; height: 18px; border-radius: 50%;
+    background: #120B1E; border: 3px solid var(--ink); transform: translateX(-50%);
+}
+.risk-meter-labels { display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--ink-mute); margin-top: 0.5rem; }
+
+.result-banner {
+    display: inline-flex; align-items: center; gap: 0.5rem;
+    padding: 0.5rem 0.9rem; border-radius: 999px;
+    font-weight: 500; font-size: 0.85rem; margin-bottom: 1rem;
+}
+.result-low    { background: rgba(45,217,192,0.12); color: var(--teal); }
+.result-medium { background: rgba(167,139,250,0.15); color: var(--violet); }
+.result-high   { background: rgba(255,107,107,0.12); color: var(--danger); }
+
+.class-bars { display: flex; align-items: flex-end; gap: 10px; height: 60px; margin-bottom: 6px; }
+.class-bar { width: 14px; border-radius: 4px; background: var(--violet); }
+.class-bar-labels { display: flex; gap: 10px; }
+.class-bar-label { width: 14px; font-size: 9px; color: var(--ink-mute); text-align: center; }
+
+section[data-testid="stSidebar"] { background: #140F20; border-right: 1px solid var(--card-line); }
+section[data-testid="stSidebar"] * { color: var(--ink) !important; }
+div[data-testid="stFileUploader"] { background: #140F20; border-radius: 12px; padding: 0.6rem; }
+.stChatMessage { background: #140F20 !important; border-radius: 12px !important; }
+
+/* Scan animation shown over the photo while the AI is analyzing it */
+.scan-frame { position: relative; border-radius: 14px; overflow: hidden; }
+.scan-frame::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; height: 3px;
+    background: linear-gradient(90deg, transparent, var(--teal), var(--violet), transparent);
+    box-shadow: 0 0 10px 2px rgba(45,217,192,0.6);
+    animation: scan-sweep 1.6s ease-in-out infinite;
+    z-index: 2;
+}
+.scan-frame::after {
+    content: "";
+    position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(45,217,192,0.06), rgba(167,139,250,0.02));
+    z-index: 1;
+    pointer-events: none;
+}
+@keyframes scan-sweep {
+    0%   { top: 0%; }
+    50%  { top: 100%; }
+    100% { top: 0%; }
+}
+.scan-label {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--teal); margin-top: 8px;
+}
+.scan-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--teal);
+    animation: scan-pulse 1s ease-in-out infinite;
+}
+@keyframes scan-pulse {
+    0%, 100% { opacity: 0.3; }
+    50% { opacity: 1; }
+}
+</style>
+"""
+
+
+def render_hero():
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+    st.markdown(
+        textwrap.dedent("""\
+        <div class="app-hero">
+            <svg width="100%" height="70" viewBox="0 0 600 70" style="position:absolute; top:0; left:0; opacity:0.5;">
+                <polyline points="0,50 40,30 80,45 120,15 160,35 200,10 240,40 280,20 320,50 360,25 400,45 440,15 480,38 520,20 560,42 600,28" fill="none" stroke="#A78BFA" stroke-width="1"/>
+                <polyline points="0,60 40,45 80,55 120,35 160,50 200,30 240,55 280,38 320,60 360,42 400,58 440,32 480,52 520,38 560,58 600,45" fill="none" stroke="#7F5AF0" stroke-width="0.6"/>
+            </svg>
+            <div class="app-hero-title">Skin disease detector</div>
+            <div class="app-hero-sub">
+                Upload a photo of a spot on your skin for a simple, plain-language
+                first impression, plus a local AI assistant for follow-up questions.
+            </div>
+        </div>
+        """),
+        unsafe_allow_html=True,
+    )
+
+
+def render_risk_meter(risk: str):
+    position = {"low": 16, "medium": 50, "high": 84}.get(risk, 50)
+    st.markdown(
+        textwrap.dedent(f"""\
+        <div class="risk-meter-wrap">
+            <div class="risk-meter-track">
+                <div class="risk-meter-marker" style="left:{position}%;"></div>
+            </div>
+            <div class="risk-meter-labels">
+                <span>Low</span>
+                <span>Medium</span>
+                <span>High</span>
+            </div>
+        </div>
+        """),
+        unsafe_allow_html=True,
+    )
+
+
+def render_confidence_ring(prob: float, simple_name: str):
+    pct = round(prob * 100)
+    st.markdown(
+        textwrap.dedent(f"""\
+        <div class="ring-wrap">
+            <div class="ring" style="background: conic-gradient(#A78BFA {pct}%, rgba(255,255,255,0.06) 0);">
+                <div class="ring-inner">
+                    <span style="font-size:16px; font-weight:600; color:var(--ink);">{pct}%</span>
+                    <span style="font-size:9px; color:var(--ink-mute);">match</span>
+                </div>
+            </div>
+            <div>
+                <p style="font-size:0.78rem; color:var(--ink-mute); margin:0;">Best match</p>
+                <p style="font-size:0.95rem; color:var(--ink); margin:0; font-weight:500;">{simple_name}</p>
+            </div>
+        </div>
+        """),
+        unsafe_allow_html=True,
+    )
+
+
+def render_class_bars(ranked, class_info):
+    max_prob = max(p for _, p in ranked) or 1.0
+    bars = "".join(
+        f'<div class="class-bar" style="height:{max(6, round((p / max_prob) * 60))}px; '
+        f'opacity:{0.35 + 0.65 * (p / max_prob):.2f};"></div>'
+        for _, p in ranked[:5]
+    )
+    labels = "".join(
+        f'<span class="class-bar-label">{class_info.get(c, {}).get("simple_name", c)[:5]}</span>'
+        for c, _ in ranked[:5]
+    )
+    st.markdown(
+        textwrap.dedent(f"""\
+        <p style="font-size:0.78rem; color:var(--ink-mute); margin:0 0 10px;">Confidence by class</p>
+        <div class="class-bars">{bars}</div>
+        <div class="class-bar-labels">{labels}</div>
+        """),
+        unsafe_allow_html=True,
+    )
+
+
+def image_to_base64(image: Image.Image) -> str:
+    buf = io.BytesIO()
+    image.convert("RGB").save(buf, format="JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def render_scanning_image(image: Image.Image, scanning: bool = True):
+    """Show the uploaded/captured photo. When scanning=True, overlays an
+    animated scan-line effect (used while the model is analyzing it)."""
+    b64 = image_to_base64(image)
+    frame_class = "scan-frame" if scanning else ""
+    label_html = (
+        '<div class="scan-label"><span class="scan-dot"></span>Scanning photo...</div>'
+        if scanning else ""
+    )
+    st.markdown(
+        textwrap.dedent(f"""\
+        <div class="{frame_class}">
+            <img src="data:image/jpeg;base64,{b64}" style="width:100%; border-radius:14px; display:block;" />
+        </div>
+        {label_html}
+        """),
+        unsafe_allow_html=True,
+    )
+
+
+def render_result_banner(risk: str, emoji: str, banner_word: str):
+    st.markdown(
+        f'<div class="result-banner result-{risk}">{banner_word}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_breakdown_chart(ranked) -> str:
+    """Build a horizontal bar chart (as HTML) showing every class's
+    confidence percentage, sorted highest to lowest.
+
+    IMPORTANT: every line below has zero leading whitespace on purpose —
+    Streamlit's markdown renderer treats 4+ leading spaces as a code block,
+    which would show this as raw text instead of rendering it as HTML.
+    """
+    rows = []
+    for cls, prob in ranked:
+        label = CLASS_INFO.get(cls, {}).get("simple_name", cls.replace("_", " ").title())
+        pct = prob * 100
+        risk = CLASS_INFO.get(cls, {}).get("risk", "medium")
+        bar_color = {"low": "#2DD9C0", "medium": "#A78BFA", "high": "#FF6B6B"}[risk]
+        row_html = (
+            '<div style="margin-bottom:10px;">'
+            '<div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--ink); margin-bottom:4px;">'
+            f'<span>{label}</span>'
+            f'<span style="color:var(--ink-mute);">{pct:.1f}%</span>'
+            '</div>'
+            '<div style="height:8px; border-radius:999px; background:rgba(255,255,255,0.06);">'
+            f'<div style="height:100%; width:{max(pct, 1.5):.1f}%; border-radius:999px; background:{bar_color};"></div>'
+            '</div>'
+            '</div>'
+        )
+        rows.append(row_html)
+    return "<div>" + "".join(rows) + "</div>"
 
 
 def main():
-    # Language picker drives every string below it, so resolve it first.
-    if "lang" not in st.session_state:
-        st.session_state.lang = "en"
-
     st.set_page_config(page_title="Skin Disease Detector", page_icon="🩺", layout="centered")
+    render_hero()
 
-    lang_col, _ = st.columns([1, 2])
-    with lang_col:
-        selected_label = st.selectbox(
-            UI_TEXT[st.session_state.lang]["language_label"],
-            options=list(LANGUAGES.values()),
-            index=list(LANGUAGES.keys()).index(st.session_state.lang),
+    with st.sidebar:
+        st.markdown("### 🧠 Chat Assistant")
+        st.success(f"Ready — running locally via Ollama ({OLLAMA_MODEL})")
+        st.caption(
+            "No API key needed. Make sure `ollama serve` is running and "
+            f"you've pulled the model with `ollama pull {OLLAMA_MODEL}`."
         )
-        st.session_state.lang = [k for k, v in LANGUAGES.items() if v == selected_label][0]
+        st.markdown("---")
+        st.caption(
+            "Ask about your result, or ask for a dermatologist near you — "
+            "location questions are answered with real map data, not guesses."
+        )
 
-    lang = st.session_state.lang
-    T = UI_TEXT[lang]
+    st.markdown('<div class="app-card">', unsafe_allow_html=True)
+    st.info(
+        "💙 **A quick note:** This tool gives you a helpful first impression, "
+        "not a medical diagnosis. It can make mistakes. If a spot worries you, "
+        "please see a doctor — no matter what this tool says."
+    )
 
-    st.title(T["app_title"])
-    st.write(T["intro"])
-    st.info(T["disclaimer"])
+    upload_tab, scan_tab = st.tabs(["📁 Upload photo", "📷 Scan with camera"])
 
-    uploaded_file = st.file_uploader(T["uploader_label"], type=["jpg", "jpeg", "png"])
+    uploaded_file = None
+    with upload_tab:
+        uploaded_file = st.file_uploader(
+            "Choose a photo from your device",
+            type=["jpg", "jpeg", "png"],
+        )
+    with scan_tab:
+        camera_file = st.camera_input("Take a photo of the spot")
+        if camera_file is not None:
+            uploaded_file = camera_file
+
+    st.markdown('</div>', unsafe_allow_html=True)
 
     if uploaded_file is not None:
+        st.markdown('<div class="app-card">', unsafe_allow_html=True)
         image = Image.open(uploaded_file)
-        st.image(image, caption=T["photo_caption"], use_container_width=True)
+        image_slot = st.empty()
+        with image_slot.container():
+            render_scanning_image(image, scanning=True)
+        st.markdown('</div>', unsafe_allow_html=True)
 
         model, class_names = load_model()
         img_array = preprocess(image)
 
-        with st.spinner(T["spinner"]):
+        with st.spinner("Taking a look..."):
             preds = model.predict(img_array, verbose=0)[0]
+
+        # Swap the animated scan overlay for a plain photo now that we're done
+        with image_slot.container():
+            render_scanning_image(image, scanning=False)
 
         ranked = sorted(zip(class_names, preds), key=lambda x: x[1], reverse=True)
         top_class, top_prob = ranked[0]
-        risk = CLASS_RISK.get(top_class, "medium")
-        info = CLASS_INFO[lang].get(top_class, {})
-        style = RISK_STYLE[lang][risk]
+        info = CLASS_INFO.get(top_class, {})
+        risk = info.get("risk", "medium")
+        style = RISK_STYLE[risk]
 
-        st.divider()
+        st.markdown('<div class="app-card">', unsafe_allow_html=True)
 
-        # One big, simple headline result
-        if risk == "high":
-            st.error(f"## {style['emoji']} {style['banner_word']}")
-        elif risk == "medium":
-            st.warning(f"## {style['emoji']} {style['banner_word']}")
-        else:
-            st.success(f"## {style['emoji']} {style['banner_word']}")
+        render_result_banner(risk, style["emoji"], style["banner_word"])
+        render_confidence_ring(top_prob, info.get("simple_name", top_class))
+        render_risk_meter(risk)
 
-        st.markdown(f"### {T['this_looks_like']} {info.get('simple_name', top_class)}")
-        st.write(
-            f"{T['confidence_prefix']} **{confidence_words(top_prob, lang)}** "
-            f"{T['confidence_suffix']} ({top_prob*100:.0f}%)."
-        )
         st.write(info.get("explanation", ""))
 
-        st.markdown(f"#### {T['what_should_you_do']}")
+        st.markdown("#### What should you do?")
         if risk == "high":
-            st.write(T["advice_high"])
+            st.write("📅 **See a doctor soon.** It's better to get it checked and find out it's nothing, than to wait.")
         elif risk == "medium":
-            st.write(T["advice_medium"])
+            st.write("📅 **Get it checked when you can.** Not an emergency, but worth mentioning to a doctor.")
         else:
-            st.write(T["advice_low"])
-            st.markdown(f"##### {T['care_tips_header']}")
-            st.caption(T["care_tips_note"])
-            for tip in care_tips_for(top_class, lang):
-                st.write(tip)
+            st.write("👀 **Keep an eye on it.** If it changes size, shape, or color, or starts bothering you, get it checked.")
 
-        st.caption(T["footer_note"])
+        st.caption(
+            "Remember: this tool looked at one photo and made its best guess. "
+            "A doctor can examine it in person, ask about your history, and "
+            "use tools this app doesn't have — always the safest next step "
+            "for anything that concerns you."
+        )
 
-        # Optional details for anyone curious
-        with st.expander(T["expander_label"]):
-            for cls, prob in ranked:
-                label = CLASS_INFO[lang].get(cls, {}).get("simple_name", cls.replace("_", " ").title())
-                st.write(f"{label} — {prob*100:.1f}%")
-                st.progress(float(prob))
+        with st.expander("Want to see everything the tool considered?", expanded=True):
+            st.markdown(render_breakdown_chart(ranked), unsafe_allow_html=True)
+
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="app-card">', unsafe_allow_html=True)
+        st.markdown("#### 💬 Have questions about this result?")
+
+        st.text_input(
+            "📍 Your city or area (used only to find nearby dermatologists)",
+            key="user_location",
+            placeholder="e.g. Guntur, Andhra Pradesh",
+        )
+
+        if "chat_history" not in st.session_state:
+            st.session_state.chat_history = []
+
+        for msg in st.session_state.chat_history:
+            with st.chat_message(msg["role"]):
+                st.write(msg["content"])
+
+        user_question = st.chat_input("Ask something, e.g. 'Is this dangerous?' or 'best dermatologist near me'")
+        if user_question:
+            with st.chat_message("user"):
+                st.write(user_question)
+
+            answer = None
+            with st.chat_message("assistant"):
+                with st.spinner("Thinking..."):
+                    try:
+                        if is_asking_for_dermatologist(user_question):
+                            answer, clinics = answer_dermatologist_question(
+                                st.session_state.get("user_location", "")
+                            )
+                            st.write(answer)
+                            if clinics:
+                                render_clinics_map(clinics)
+                        else:
+                            answer = chat_with_ai(
+                                top_class, info, top_prob,
+                                st.session_state.chat_history, user_question,
+                            )
+                            st.write(answer)
+                    except requests.exceptions.ConnectionError:
+                        st.error(
+                            "Couldn't reach Ollama. Make sure it's running — "
+                            "open a terminal and run `ollama serve`, then try again."
+                        )
+                    except Exception as e:
+                        st.error(f"Something went wrong reaching the chat assistant: {e}")
+
+            if answer:
+                st.session_state.chat_history.append({"role": "user", "content": user_question})
+                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+
+        st.markdown('</div>', unsafe_allow_html=True)
 
 
 if __name__ == "__main__":

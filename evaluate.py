@@ -7,7 +7,7 @@ class_names = json.load(open("models/class_names.json"))
 model = tf.keras.models.load_model("models/skin_disease_model.keras")
 
 test_ds = tf.keras.utils.image_dataset_from_directory(
-    "data/processed/test", image_size=(224, 224), batch_size=32,
+    "data/processed/test", image_size=(160, 160), batch_size=32,
     label_mode="categorical", shuffle=False)
 
 y_true, y_pred = [], []

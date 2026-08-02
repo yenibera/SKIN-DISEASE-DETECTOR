@@ -4,8 +4,8 @@ from tensorflow.keras import layers, models
 from tensorflow.keras.applications import EfficientNetB0
 from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping, ReduceLROnPlateau
 
-IMG_SIZE = (224, 224)
-BATCH_SIZE = 32
+IMG_SIZE = (160, 160)
+BATCH_SIZE = 16
 
 # Load data
 train_ds = tf.keras.utils.image_dataset_from_directory(
@@ -59,13 +59,13 @@ callbacks = [
 model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="categorical_crossentropy", metrics=["accuracy"])
 model.fit(train_ds, validation_data=val_ds, epochs=15, class_weight=class_weights, callbacks=callbacks)
 
-# Phase 2: fine-tune top layers of EfficientNet
+# ---- Phase 2: fine-tune top layers of the base model ----
 base_model.trainable = True
-for layer in base_model.layers[:-30]:
+for layer in base_model.layers[:-15]:
     layer.trainable = False
 
 model.compile(optimizer=tf.keras.optimizers.Adam(1e-5), loss="categorical_crossentropy", metrics=["accuracy"])
 model.fit(train_ds, validation_data=val_ds, epochs=10, class_weight=class_weights, callbacks=callbacks)
 
-model.save("models/skin_disease_model.keras")
+#model.save("models/skin_disease_model.keras")
 print("Model saved!")
